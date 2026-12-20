@@ -1,0 +1,82 @@
+name: ZhenHaokan iOS
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  ipa:
+    runs-on: macos-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: native/go.mod
+          cache-dependency-path: native/go.sum
+      - name: Choose Xcode and prepare XcodeGen
+        run: |
+          set -eu
+          ls -d /Applications/Xcode*.app
+          python3 - <<'PY'
+          import glob, os, re, subprocess
+          choices=[]
+          for p in glob.glob('/Applications/Xcode*.app/Contents/Developer'):
+              r=subprocess.run(['xcrun','--sdk','iphoneos','--show-sdk-version'],env={**os.environ,'DEVELOPER_DIR':p},capture_output=True,text=True)
+              if not r.returncode and re.fullmatch(r'\d+(\.\d+)*',r.stdout.strip()): choices.append((tuple(map(int,r.stdout.strip().split('.'))),p))
+          v,p=max(choices)
+          print('iOS SDK',v,p)
+          if v<(27,0): raise SystemExit('Requires an iOS 27 SDK runner')
+          with open(os.environ['GITHUB_ENV'],'a') as f: print('DEVELOPER_DIR='+p,file=f)
+          PY
+          command -v xcodegen || brew install xcodegen
+      - name: Fetch verified FFmpegKit
+        run: |
+          set -eu
+          curl -fsSL --retry 3 https://pub.dev/api/archives/ffmpeg_kit_flutter_new_min_gpl-2.6.2.tar.gz -o "$RUNNER_TEMP/kit.tar.gz"
+          echo "95ff99c4639369bc340416d99a616560984f6541c73282e40892c324d4f9bf72  $RUNNER_TEMP/kit.tar.gz" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/kit"
+          tar -xzf "$RUNNER_TEMP/kit.tar.gz" -C "$RUNNER_TEMP/kit"
+          (cd "$RUNNER_TEMP/kit/ios" && bash ../scripts/setup_ios.sh)
+          cp -R "$RUNNER_TEMP/kit/ios/Frameworks" ios_native/Frameworks
+          for lib in ffmpegkit libavcodec libavdevice libavfilter libavformat libavutil libswresample libswscale; do
+            test -f "ios_native/Frameworks/$lib.xcframework/Info.plist"
+          done
+      - name: Build all sources for iPhone
+        run: |
+          set -eu
+          xcodebuild -version
+          python3 - <<'PY'
+          import sys, plistlib, pathlib
+          sys.path.insert(0,'scripts')
+          import build_ios_native as b
+          p=pathlib.Path('ios_native/ZhenHaokan/Resources/Info.plist')
+          d=plistlib.loads(p.read_bytes()); d.update(CFBundleName='ZhenHaokan',CFBundleDisplayName='ZhenHaokan'); p.write_bytes(plistlib.dumps(d))
+          b.prepare_ffmpeg_frameworks()
+          b.build_core(False,b.BuildVariant(True))
+          b.generate_project()
+          b.build_app('Release','generic/platform=iOS',b.device_data,False)
+          PY
+      - name: Package and verify
+        run: |
+          set -eu
+          mkdir Payload
+          ditto .work/ios-native/DeviceData/Build/Products/Release-iphoneos/ZhenHaokan.app Payload/ZhenHaokan.app
+          app=Payload/ZhenHaokan.app
+          test -x "$app/ZhenHaokan"
+          test ! -e "$app/embedded.mobileprovision"
+          test "$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")" = ZhenHaokan
+          plutil -extract MinimumOSVersion raw "$app/Info.plist"
+          test -f "$app/Frameworks/ffmpegkit.framework/ffmpegkit"
+          zip -qry ZhenHaokan.ipa Payload
+          unzip -tq ZhenHaokan.ipa
+          shasum -a 256 ZhenHaokan.ipa > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ZhenHaokan-iOS
+          path: |
+            ZhenHaokan.ipa
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 7
